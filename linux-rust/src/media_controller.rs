@@ -22,6 +22,7 @@ use tokio::sync::Mutex;
 #[derive(Clone, Debug)]
 struct OwnedCardProfileInfo {
     name: Option<String>,
+    description: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -564,7 +565,17 @@ impl MediaController {
             return cached_profile;
         }
 
-        for profile in ["a2dp-sink-sbc_xq", "a2dp-sink-sbc", "a2dp-sink"] {
+        // PipeWire exposes its highest-priority codec as the plain "a2dp-sink"
+        // profile. If that codec is better than SBC (e.g. AAC, which AirPods use
+        // natively, or LDAC/aptX), prefer it; otherwise prefer SBC-XQ over SBC.
+        let default_is_sbc = self.default_a2dp_codec_is_sbc(index).await;
+        let order: &[&str] = if default_is_sbc {
+            &["a2dp-sink-sbc_xq", "a2dp-sink-sbc", "a2dp-sink"]
+        } else {
+            &["a2dp-sink", "a2dp-sink-sbc_xq", "a2dp-sink-sbc"]
+        };
+
+        for &profile in order {
             if self.is_profile_available(index, profile).await {
                 info!("Selected best available A2DP profile: {}", profile);
                 self.state.lock().await.cached_a2dp_profile = profile.to_string();
@@ -573,6 +584,30 @@ impl MediaController {
         }
         debug!("No suitable profile found");
         String::new()
+    }
+
+    /// Returns true if the default "a2dp-sink" profile uses SBC, or if it is
+    /// missing or its codec cannot be determined.
+    async fn default_a2dp_codec_is_sbc(&self, card_index: u32) -> bool {
+        tokio::task::spawn_blocking(move || {
+            let description = get_card_info_list_sync()
+                .into_iter()
+                .find(|c| c.index == card_index)
+                .and_then(|card| {
+                    card.profiles
+                        .into_iter()
+                        .find(|p| p.name.as_deref() == Some("a2dp-sink"))
+                        .and_then(|p| p.description)
+                });
+            let is_sbc = description
+                .as_deref()
+                .map(|d| d.to_uppercase().contains("SBC"))
+                .unwrap_or(true);
+            debug!("Default a2dp-sink profile: {:?}, uses SBC: {}", description, is_sbc);
+            is_sbc
+        })
+            .await
+            .unwrap_or(true)
     }
 
     async fn is_profile_available(&self, card_index: u32, profile: &str) -> bool {
@@ -918,6 +953,7 @@ fn get_card_info_list_sync() -> Vec<OwnedCardInfo> {
                     .iter()
                     .map(|p| OwnedCardProfileInfo {
                         name: p.name.as_ref().map(|n| n.to_string()),
+                        description: p.description.as_ref().map(|d| d.to_string()),
                     })
                     .collect();
                 cards.borrow_mut().push(OwnedCardInfo {
