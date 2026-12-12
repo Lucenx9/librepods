@@ -320,6 +320,21 @@ impl App {
                                 });
                             devices_list.get(&mac).map(|d| d.type_.clone())
                         };
+                        // On the very first connection the device may not be in
+                        // devices.json yet (it is written asynchronously by the
+                        // AACP manager). Fall back to the managers registered
+                        // for this device.
+                        let type_ = type_.or_else(|| {
+                            let device_managers = self.device_managers.blocking_read();
+                            let managers = device_managers.get(&mac)?;
+                            if managers.get_aacp().is_some() {
+                                Some(DeviceType::AirPods)
+                            } else if managers.get_att().is_some() {
+                                Some(DeviceType::Nothing)
+                            } else {
+                                None
+                            }
+                        });
                         match type_ {
                             Some(DeviceType::AirPods) => {
                                 let device_managers = self.device_managers.blocking_read();
