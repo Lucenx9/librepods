@@ -714,11 +714,28 @@ impl AACPManager {
                     },
                 };
                 let mut state = self.state.lock().await;
-                if let Some(mac) = state.airpods_mac
-                    && let Some(device_data) = state.devices.get_mut(&mac.to_string())
-                {
+                if let Some(mac) = state.airpods_mac {
+                    // Create the entry on first connection, so the name and
+                    // information are saved right away.
+                    let mac_str = mac.to_string();
+                    let device_data = state.devices.entry(mac_str.clone()).or_insert(DeviceData {
+                        name: mac_str,
+                        type_: DeviceType::AirPods,
+                        information: None,
+                    });
                     device_data.name = info.name.clone();
-                    device_data.information = Some(DeviceInformation::AirPods(info.clone()));
+                    match device_data.information.as_mut() {
+                        // The Information packet carries no LE keys: keep the
+                        // ones already stored instead of wiping them.
+                        Some(DeviceInformation::AirPods(existing)) => {
+                            let le_keys = existing.le_keys.clone();
+                            *existing = info.clone();
+                            existing.le_keys = le_keys;
+                        }
+                        _ => {
+                            device_data.information = Some(DeviceInformation::AirPods(info.clone()));
+                        }
+                    }
                 }
                 let json = serde_json::to_string(&state.devices).unwrap();
                 if let Some(parent) = get_devices_path().parent()
