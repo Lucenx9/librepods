@@ -1,6 +1,7 @@
 mod bluetooth;
 mod devices;
 mod media_controller;
+mod single_instance;
 mod ui;
 mod utils;
 
@@ -77,7 +78,19 @@ fn main() -> iced::Result {
     }
     env_logger::init();
 
+    let instance = single_instance::acquire();
+    if let single_instance::Instance::Secondary = instance {
+        info!("LibrePods is already running");
+        if !args.no_tray && !args.start_minimized {
+            single_instance::activate_running_instance();
+        }
+        return Ok(());
+    }
+
     let (ui_tx, ui_rx) = unbounded_channel::<BluetoothUIMessage>();
+    if let single_instance::Instance::Primary(conn) = instance {
+        single_instance::serve(conn, ui_tx.clone());
+    }
 
     let device_managers: Arc<RwLock<HashMap<String, DeviceManagers>>> =
         Arc::new(RwLock::new(HashMap::new()));
