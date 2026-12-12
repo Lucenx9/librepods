@@ -13,11 +13,13 @@ use libpulse_binding::proplist::Proplist;
 use libpulse_binding::volume::{ChannelVolumes, Volume};
 use log::{debug, error, info, warn};
 use std::cell::RefCell;
-use std::process::Command;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
+
+/// How many times to poll (every 500 ms) for the A2DP profiles to appear.
+const A2DP_WAIT_ATTEMPTS: u32 = 20;
 
 #[derive(Clone, Debug)]
 struct OwnedCardProfileInfo {
@@ -327,25 +329,25 @@ impl MediaController {
             }
         }
 
-        if !self.is_a2dp_profile_available().await {
-            warn!("A2DP profile not available, attempting to restart WirePlumber");
-            if self.restart_wire_plumber().await {
-                let mut state = self.state.lock().await;
-                state.device_index = self
-                    .get_audio_device_index(&state.connected_device_mac)
-                    .await;
-                debug!(
-                    "Updated device_index after WirePlumber restart: {:?}",
-                    state.device_index
+        // Right after the AirPods connect, PipeWire may not have created the
+        // card's A2DP profiles yet. Wait for them instead of restarting
+        // WirePlumber, which would interrupt audio for every application.
+        let mut attempts = 0;
+        while !self.is_a2dp_profile_available().await {
+            attempts += 1;
+            if attempts > A2DP_WAIT_ATTEMPTS {
+                error!(
+                    "A2DP profile still not available after waiting {} s, not changing the audio profile",
+                    A2DP_WAIT_ATTEMPTS / 2
                 );
-                if !self.is_a2dp_profile_available().await {
-                    error!("A2DP profile still not available after WirePlumber restart");
-                    return;
-                }
-            } else {
-                error!("Could not restart WirePlumber, A2DP profile unavailable");
                 return;
             }
+            debug!("A2DP profile not available yet, waiting (attempt {})", attempts);
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let mut state = self.state.lock().await;
+            state.device_index = self
+                .get_audio_device_index(&state.connected_device_mac)
+                .await;
         }
 
         let preferred_profile = self.get_preferred_a2dp_profile().await;
@@ -592,25 +594,6 @@ impl MediaController {
         })
             .await
             .unwrap_or(false)
-    }
-
-    async fn restart_wire_plumber(&self) -> bool {
-        info!("Restarting WirePlumber to rediscover A2DP profiles");
-        let result = Command::new("systemctl")
-            .args(["--user", "restart", "wireplumber"])
-            .output();
-
-        match result {
-            Ok(output) if output.status.success() => {
-                info!("WirePlumber restarted successfully");
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                true
-            }
-            _ => {
-                error!("Failed to restart WirePlumber. Do you use wireplumber?");
-                false
-            }
-        }
     }
 
     async fn get_audio_device_index(&self, mac: &str) -> Option<u32> {
