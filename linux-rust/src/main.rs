@@ -102,6 +102,43 @@ fn main() -> iced::Result {
     }
 }
 
+/// Waits until a Bluetooth adapter is present and powered on.
+///
+/// At login the adapter may not exist yet, or Bluetooth may be turned off
+/// (e.g. rfkill soft-blocked). Instead of aborting, keep trying to power it on
+/// and wait for the user to enable Bluetooth.
+async fn wait_for_adapter(session: &bluer::Session) -> bluer::Adapter {
+    let mut warned = false;
+    loop {
+        match session.default_adapter().await {
+            Ok(adapter) => {
+                if adapter.is_powered().await.unwrap_or(false) {
+                    return adapter;
+                }
+                match adapter.set_powered(true).await {
+                    Ok(()) => return adapter,
+                    Err(e) => {
+                        if !warned {
+                            warn!(
+                                "Bluetooth adapter is off and could not be powered on ({}). Waiting for Bluetooth to be enabled...",
+                                e
+                            );
+                            warned = true;
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                if !warned {
+                    warn!("No Bluetooth adapter available yet ({}). Waiting...", e);
+                    warned = true;
+                }
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    }
+}
+
 async fn async_main(
     ui_tx: tokio::sync::mpsc::UnboundedSender<BluetoothUIMessage>,
     device_managers: Arc<RwLock<HashMap<String, DeviceManagers>>>,
@@ -145,13 +182,20 @@ async fn async_main(
             command_tx: None,
             ui_tx: Some(ui_tx.clone()),
         };
-        let handle = tray.spawn().await.unwrap();
-        Some(handle)
+        // When started from XDG autostart, the StatusNotifierWatcher (provided by
+        // the panel/bar) may not be registered yet. Let ksni wait for it and
+        // register the item once it appears instead of failing immediately.
+        match tray.assume_sni_available(true).spawn().await {
+            Ok(handle) => Some(handle),
+            Err(e) => {
+                warn!("Failed to start system tray, continuing without it: {}", e);
+                None
+            }
+        }
     };
 
     let session = bluer::Session::new().await?;
-    let adapter = session.default_adapter().await?;
-    adapter.set_powered(true).await?;
+    let adapter = wait_for_adapter(&session).await;
 
     let le_tray_clone = tray_handle.clone();
     tokio::spawn(async move {
